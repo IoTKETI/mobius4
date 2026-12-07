@@ -132,3 +132,86 @@ test("starts silently when cse.supported_resource_types is unset", () => {
   assert.doesNotMatch(output, /supported_resource_types/,
     "a deployment that never set the key should get no warning about it");
 });
+
+// cse.notification_target_health -- DEC-142 (mobius4-dev-tool),
+// docs/superpowers/specs/2026-12-07-notification-target-health-design.md. CONFIG_DIR's
+// default.json already carries the full block (config/default.json ships it), so these only
+// override the one field each case is about; the rest are whatever default.json has.
+
+test("refuses to start when a notification_target_health count is negative", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know", notification_target_health: { suspend_after_failures: -1 } },
+  });
+  assert.equal(status, 1, "a negative failure count must stop startup");
+  assert.match(output, /suspend_after_failures/);
+  assert.match(output, /non-negative integer/i);
+});
+
+test("refuses to start when a notification_target_health count is not an integer", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know", notification_target_health: { suspend_initial_seconds: 2.5 } },
+  });
+  assert.equal(status, 1, "a fractional number of seconds cannot be used as a backoff interval");
+  assert.match(output, /suspend_initial_seconds/);
+});
+
+test("refuses to start when suspend_max_seconds is negative", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know", notification_target_health: { suspend_max_seconds: -5 } },
+  });
+  assert.equal(status, 1);
+  assert.match(output, /suspend_max_seconds/);
+});
+
+test("refuses to start when log_summary_interval_seconds is negative", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know", notification_target_health: { log_summary_interval_seconds: -300 } },
+  });
+  assert.equal(status, 1);
+  assert.match(output, /log_summary_interval_seconds/);
+});
+
+test("refuses to start when suspend_initial_seconds is greater than suspend_max_seconds", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know",
+      notification_target_health: { suspend_initial_seconds: 700, suspend_max_seconds: 600 } },
+  });
+  assert.equal(status, 1, "the initial backoff must not start past its own ceiling");
+  assert.match(output, /suspend_initial_seconds/);
+  assert.match(output, /suspend_max_seconds/);
+});
+
+test("starts silently when every notification_target_health value is valid", () => {
+  const { status, output } = runGuard({
+    cse: { admin: "an-identity-only-we-know",
+      notification_target_health: {
+        suspend_after_failures: 0, suspend_initial_seconds: 10, suspend_max_seconds: 10, log_summary_interval_seconds: 60,
+      } },
+  });
+  assert.equal(status, 0, "suspend_after_failures=0 (disabling suspension) must be accepted");
+  assert.doesNotMatch(output, /notification_target_health/i);
+});
+
+test("starts with defaults when cse.notification_target_health is entirely absent from config", () => {
+  // Models an existing local.json from before this feature shipped: it has no
+  // notification_target_health key at all, and default.json -- for this one test's config
+  // directory only -- does not ship it either, so config.has() is actually false rather than
+  // merely "not overridden". cse/noti-target-health.js's own fallback to DEFAULT_CONFIG is
+  // covered separately (test/noti-target-health.test.js); this only pins that validate.js does
+  // not refuse to start just because the key is missing.
+  const config = require("config");
+  const strippedDefault = config.util.parseFile(path.join(REPO_ROOT, "config", "default.json"));
+  delete strippedDefault.cse.notification_target_health;
+  assert.equal(strippedDefault.cse.notification_target_health, undefined, "setup check: the key must actually be gone");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mobius4-config-guard-no-nth-"));
+  fs.writeFileSync(path.join(dir, "default.json"), JSON.stringify(strippedDefault));
+
+  const merged = { logging: { level: "info", file: { enabled: false } }, cse: { admin: "an-identity-only-we-know" } };
+  const result = spawnSync(
+    process.execPath,
+    ["-e", "require('./config/validate').validate_config(require('./logger'))"],
+    { cwd: REPO_ROOT, env: { ...process.env, NODE_ENV: "test", NODE_CONFIG_DIR: dir, NODE_CONFIG: JSON.stringify(merged) }, encoding: "utf8" }
+  );
+  assert.equal(result.status, 0, `a missing key must not block startup: ${result.stdout}${result.stderr}`);
+});

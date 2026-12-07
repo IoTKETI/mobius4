@@ -3,6 +3,8 @@ const config = require("config");
 const { Op } = require('sequelize');
 
 const logger = require("../logger").forFile(__filename);
+const metrics = require("../metrics");
+const notiTargetHealth = require("./noti-target-health");
 const mqtt = require("../bindings/mqtt");
 const SUB = require('../models/sub-model');
 const AE = require('../models/ae-model');
@@ -432,7 +434,46 @@ async function send_sub_del_noti(sub_res) {
     
 }
 
+// A receiver's 4xx/5xx body is attacker- or at least operator-controlled on the far end, and an
+// oversized one landed in the log just as the connection-failure case did before this file tracked
+// target health -- the data itself was never the problem (unlike the axios error object below),
+// but an unbounded one still is.
+const MAX_REJECTED_DATA_LOG_LENGTH = 2000;
+
+function truncated_rejection_data(data) {
+    let str;
+    try { str = typeof data === 'string' ? data : JSON.stringify(data); } catch { str = String(data); }
+    if (str.length <= MAX_REJECTED_DATA_LOG_LENGTH) return data;
+    return str.slice(0, MAX_REJECTED_DATA_LOG_LENGTH) + `... (truncated, ${str.length} chars total)`;
+}
+
+// Shared by the two "a response came back" branches below (2xx, and 4xx/5xx): per spec ②, any
+// response at all -- including a rejection -- proves the origin is reachable, which clears its
+// connection-failure history and suspension. Logged only when there was something to recover
+// from; a target that never failed must not produce a line every time it succeeds.
+function report_recovery_if_any(noti_target, sur) {
+    const recovery = notiTargetHealth.get_default().record_success(noti_target);
+    if (recovery) {
+        logger.info({ sur, target: noti_target, failures: recovery.failures, skipped: recovery.skipped },
+            'http notification target recovered');
+    }
+}
+
 async function http_noti(noti_target, sgn) {
+    const sur = sgn['m2m:sgn'].sur;
+
+    // cse/noti-target-health.js tracks connection failures (no response at all) per origin and
+    // -- once a target has failed suspend_after_failures times in a row -- holds off on dialing
+    // it again until its backoff interval elapses (DEC-142). 'skip' means exactly that: do not
+    // send anything, do not log anything per attempt (the module already counted the skip; what
+    // happened is visible in the periodic summary and in the skipped metric, not in a line per
+    // event). http_noti's return value stays true regardless -- this function is fire-and-forget
+    // and nothing downstream inspects it to mean "delivered".
+    const decision = notiTargetHealth.get_default().should_send(noti_target);
+    if (decision === 'skip') return true;
+    // decision is 'send' (the common case) or 'probe' (the one attempt allowed through to test a
+    // suspended origin) -- both go on to make the same real HTTP request below.
+
     const { generate_ri } = require('./utils');
     const rqi = 'http-noti-' + generate_ri();
 
@@ -473,13 +514,42 @@ async function http_noti(noti_target, sgn) {
         })
         .then((resp) => {
             logger.debug({ target: noti_target, status: resp.status }, 'http notification acknowledged');
+            report_recovery_if_any(noti_target, sur);
         })
         .catch((err) => {
-            const sur = sgn['m2m:sgn'].sur;
             if (err.response) {
-                logger.warn({ sur, target: noti_target, status: err.response.status, data: err.response.data }, 'http notification rejected by target');
+                // The target answered -- rejected, but reachable, and therefore not a connection
+                // failure (spec ②): it must not count toward suspension, and it clears any
+                // suspension/failure history already standing against this origin (spec ①
+                // keeps this case at a per-event WARN, since a receiver answering every event
+                // with a rejection is a receiver that needs attention on every one of them, not a
+                // dead target to be quiet about).
+                report_recovery_if_any(noti_target, sur);
+                metrics.notificationsFailedTotal.inc({ reason: 'rejected' });
+                logger.warn({ sur, target: noti_target, status: err.response.status,
+                    data: truncated_rejection_data(err.response.data) }, 'http notification rejected by target');
+                return;
+            }
+
+            // No response object: a connection failure (ECONNREFUSED, ENOTFOUND, EHOSTUNREACH,
+            // ECONNRESET, a timeout, ...). err itself is deliberately never logged -- an
+            // AxiosError's own enumerable properties include the whole outgoing request config
+            // (headers, the adapter list, transform functions) and the underlying
+            // http.ClientRequest, which is what used to turn one failed delivery into hundreds of
+            // log lines. code and message say everything a human needs to tell targets apart.
+            const result = notiTargetHealth.get_default().record_connection_failure(noti_target, err.code);
+            const fields = { sur, target: noti_target, code: err.code, message: err.message };
+            if (result.is_first_of_streak) {
+                logger.warn(fields, 'http notification delivery failed');
             } else {
-                logger.warn({ sur, target: noti_target, code: err.code, err }, 'http notification delivery failed');
+                logger.debug(fields, 'http notification delivery failed');
+                if (result.summary_due) {
+                    logger.warn({
+                        sur, target: noti_target, count: result.failures, last_code: result.code,
+                        first_failure_at: new Date(result.first_failure_at).toISOString(),
+                        skipped: result.skipped,
+                    }, 'http notification target still failing');
+                }
             }
         });
 

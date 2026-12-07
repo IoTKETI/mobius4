@@ -1,4 +1,5 @@
 const config = require('config');
+const { DEFAULT_CONFIG: NOTIFICATION_TARGET_HEALTH_DEFAULTS } = require('../cse/noti-target-health');
 
 // Startup validation of deployment configuration.
 //
@@ -157,10 +158,51 @@ function validate_supported_resource_types(logger) {
     );
 }
 
+/**
+ * Verifies cse.notification_target_health (docs/superpowers/specs/2026-12-07-notification-
+ * target-health-design.md in mobius4-dev-tool, DEC-142).
+ *
+ * config/default.json always ships this block, so an absent key here means a deployment is not
+ * reading default.json at all -- which is outside what this guard can fix -- rather than an
+ * actual missing setting. cse/noti-target-health.js falls back to the same defaults in that
+ * case, so startup proceeds either way; this function only has values to check when the key is
+ * present.
+ */
+function validate_notification_target_health(logger) {
+    if (!config.has('cse.notification_target_health')) return;
+
+    const val = config.get('cse.notification_target_health');
+
+    for (const key of Object.keys(NOTIFICATION_TARGET_HEALTH_DEFAULTS)) {
+        const value = val[key];
+        if (!Number.isInteger(value) || value < 0) {
+            fail(logger,
+                `cse.notification_target_health.${key} is ${JSON.stringify(value)}, which is not ` +
+                'a non-negative integer. It controls the backoff mobius4 applies to a dead ' +
+                'notification target, and a non-integer or negative value cannot be used as a ' +
+                'count or a number of seconds.',
+                { key, value });
+            return;
+        }
+    }
+
+    // A backoff that starts above its own ceiling would suspend every origin at the capped
+    // interval forever on the very first suspension, silently dropping the intended ramp-up --
+    // worth refusing outright rather than letting it happen unnoticed.
+    if (val.suspend_initial_seconds > val.suspend_max_seconds) {
+        fail(logger,
+            `cse.notification_target_health.suspend_initial_seconds (${val.suspend_initial_seconds}) ` +
+            `is greater than suspend_max_seconds (${val.suspend_max_seconds}). The initial ` +
+            'backoff must not start past the ceiling it is supposed to grow toward.',
+            { suspend_initial_seconds: val.suspend_initial_seconds, suspend_max_seconds: val.suspend_max_seconds });
+    }
+}
+
 function validate_config(logger) {
     validate_admin_identity(logger);
     validate_poa(logger);
     validate_supported_resource_types(logger);
+    validate_notification_target_health(logger);
 }
 
 module.exports = {

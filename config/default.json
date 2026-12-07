@@ -45,7 +45,20 @@
     // tens of seconds to minutes and looks from the outside like the request was lost.
     "notification_timeout_seconds": 3,
     "subscription_verification": false,
-    "forwarding_timeout_seconds": 10
+    "forwarding_timeout_seconds": 10,
+    // How mobius4 reacts when an HTTP notification target (the origin -- scheme+host+port -- of
+    // a <subscription>'s nu) is actually down, rather than merely rejecting the request. Without
+    // this, a dead target was retried on every single event forever, and every failed attempt
+    // logged the full axios error object (its own enumerable properties include the entire
+    // request config and the underlying http.ClientRequest) -- hundreds of lines per failure.
+    // See cse/noti-target-health.js. suspend_after_failures: 0 disables the suspension/backoff
+    // below while keeping the log de-duplication.
+    "notification_target_health": {
+      "suspend_after_failures": 3,
+      "suspend_initial_seconds": 30,
+      "suspend_max_seconds": 600,
+      "log_summary_interval_seconds": 300
+    }
   },
   "cb": {
     "default_acp": {
