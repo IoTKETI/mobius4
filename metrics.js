@@ -11,6 +11,9 @@ if (!enabled) {
         httpRequestDuration:   { startTimer: () => noop },
         mqttMessagesTotal:     { inc: noop },
         resourcesCreatedTotal: { inc: noop },
+        notificationsFailedTotal:    { inc: noop },
+        notificationsSkippedTotal:   { inc: noop },
+        notificationTargetsSuspended: { inc: noop, dec: noop, set: noop },
     };
 } else {
     const client = require('prom-client');
@@ -41,6 +44,26 @@ if (!enabled) {
         name: 'mobius4_resources_created_total',
         help: 'Total oneM2M resources created',
         labelNames: ['ty'],
+    });
+
+    // cse/noti-target-health.js and cse/noti.js -- no target URL label on any of the three:
+    // a label is a new time series per value, and a notification target is operator-controlled
+    // data (any <subscription>'s nu), not a bounded set of names this CSE defines, so labeling by
+    // it would let an operator's own config grow this process's series count without bound.
+    const notificationsFailedTotal = new client.Counter({
+        name: 'mobius4_notifications_failed_total',
+        help: 'Total HTTP notifications that did not succeed',
+        labelNames: ['reason'], // 'connection' (no response at all) or 'rejected' (4xx/5xx)
+    });
+
+    const notificationsSkippedTotal = new client.Counter({
+        name: 'mobius4_notifications_skipped_total',
+        help: 'Total HTTP notifications not attempted because their target origin is suspended',
+    });
+
+    const notificationTargetsSuspended = new client.Gauge({
+        name: 'mobius4_notification_targets_suspended',
+        help: 'Current number of notification target origins under temporary suspension',
     });
 
     const logDir = path.dirname(config.get('logging.file.path'));
@@ -75,5 +98,8 @@ if (!enabled) {
         httpRequestDuration,
         mqttMessagesTotal,
         resourcesCreatedTotal,
+        notificationsFailedTotal,
+        notificationsSkippedTotal,
+        notificationTargetsSuspended,
     };
 }
