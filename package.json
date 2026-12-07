@@ -35,7 +35,8 @@
     "dev": "NODE_ENV=dev node mobius4.js",
     "pretest": "node scripts/reset-test-db.js",
     "test": "node --test --test-concurrency=1 --test-reporter=tap 'test/**/*.test.js'",
-    "probe-capabilities": "node scripts/probe-capabilities.js"
+    "probe-capabilities": "node scripts/probe-capabilities.js",
+    "notification-targets": "node scripts/notification-targets.js"
   },
   "keywords": [
     "oneM2M"
