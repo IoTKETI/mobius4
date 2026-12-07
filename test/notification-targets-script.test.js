@@ -12,9 +12,10 @@ const assert = require("node:assert/strict");
 const { Client } = require("pg");
 const config = require("config");
 const { startServer, freePort } = require("./helpers/server");
-const { create, createRoot, uniqueRn, retrieve, CSE_BASE, ADMIN } = require("./helpers/onem2m");
+const { create, createRoot, uniqueRn, retrieve, update, CSE_BASE, ADMIN } = require("./helpers/onem2m");
 const { startSink } = require("./helpers/noti-sink");
-const { run, main, discoverSubscriptionSids, classifyNu, splitCseBaseUrl } = require("../scripts/notification-targets.js");
+const { run, main, discoverSubscriptionSids, classifyNu, splitCseBaseUrl, probeOrigin, deleteSubscriptions } = require("../scripts/notification-targets.js");
+const net = require("node:net");
 
 // A database of this file's own, not the shared mobius4_test. This script's discovery is
 // deliberately CSEBase-wide (it has to see every <subscription>, not just one test's own
@@ -247,6 +248,61 @@ test("discovery pagination: more subscriptions than one page still all come back
     assert.deepEqual(new Set(found), new Set(sids));
   } finally {
     if (root) { try { await root.remove(); } catch { /* best effort */ } }
+    await srv.stop();
+  }
+});
+
+test("probe: an IPv6 literal origin that is listening is reachable", async (t) => {
+  // new URL("http://[::1]:N").hostname keeps the brackets ("[::1]"), and handing that to
+  // net.createConnection fails name resolution with ENOTFOUND. Reported as "unreachable", that
+  // made a live IPv6 target eligible for --delete --yes -- the one outcome this script must never
+  // produce for a server that is actually listening.
+  const server = net.createServer((sock) => sock.destroy());
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "::1", resolve);
+    });
+  } catch (err) {
+    t.skip(`IPv6 loopback not available here: ${err.code || err.message}`);
+    return;
+  }
+  try {
+    const { port } = server.address();
+    assert.equal(await probeOrigin(`http://[::1]:${port}`, 1000), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("--delete: a subscription whose nu changed after probing is not deleted", async () => {
+  // Eligibility is decided from a RETRIEVE taken before probing. If the subscription is updated
+  // in between -- here its nu is repointed at a live receiver -- deleting it by SID alone would
+  // remove a subscription whose current targets were never probed.
+  const srv = await startServer({ dbName: TEST_DB });
+  const sink = await startSink();
+  const deadUrl = `http://127.0.0.1:${await freePort()}/dead`;
+  let root;
+  try {
+    root = await createRoot(srv.baseUrl, "nts-stale");
+    const sid = await makeSub(srv.baseUrl, root.sid, [deadUrl]);
+
+    const result = await run({ cse: `${srv.baseUrl}/${CSE_BASE}`, origin: ADMIN, timeout: 500 });
+    assert.deepEqual(result.eligibleForDelete.map((s) => s.sid), [sid]);
+
+    const upd = await update(srv.baseUrl, sid, { "m2m:sub": { nu: [sink.url] } });
+    assert.equal(upd.rsc, "2004", `update failed: ${upd.raw.slice(0, 200)}`);
+
+    const outcome = await deleteSubscriptions(result.hostRoot, ADMIN, result.eligibleForDelete);
+    assert.equal(outcome.length, 1);
+    assert.equal(outcome[0].ok, false);
+    assert.equal(outcome[0].skipped, true);
+
+    const still = await retrieve(srv.baseUrl, sid);
+    assert.equal(still.rsc, "2000", "the changed subscription must still exist");
+  } finally {
+    if (root) { try { await root.remove(); } catch { /* best effort */ } }
+    await sink.stop();
     await srv.stop();
   }
 });

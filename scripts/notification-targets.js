@@ -193,13 +193,24 @@ async function discoverSubscriptionSids(hostRoot, resourcePath, originator, { pa
   return { sids, truncated: true };
 }
 
-async function retrieveNu(hostRoot, sid, originator) {
+async function retrieveSub(hostRoot, sid, originator) {
   const res = await onem2mRequest(hostRoot, { method: "GET", to: sid, originator });
   if (res.rsc !== "2000") {
     throw new Error(`RETRIEVE of ${sid} failed: rsc=${res.rsc} status=${res.status}`);
   }
-  const nu = res.body && res.body["m2m:sub"] && res.body["m2m:sub"].nu;
-  return Array.isArray(nu) ? nu : [];
+  const sub = (res.body && res.body["m2m:sub"]) || {};
+  return { nu: Array.isArray(sub.nu) ? sub.nu : [], ri: sub.ri, lt: sub.lt };
+}
+
+async function retrieveNu(hostRoot, sid, originator) {
+  return (await retrieveSub(hostRoot, sid, originator)).nu;
+}
+
+// What a subscription looked like when its targets were probed. Deletion is only allowed while
+// the live resource still matches it: same resource (ri), not modified since (lt), same nu set.
+function sameSnapshot(a, b) {
+  const set = (nu) => JSON.stringify([...nu].sort());
+  return a.ri === b.ri && a.lt === b.lt && set(a.nu) === set(b.nu);
 }
 
 // Only an absolute http(s) URL is something this script can meaningfully dial. Everything else a
@@ -227,7 +238,11 @@ function probeOrigin(origin, timeoutMs) {
     const u = new URL(origin);
     const port = u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80);
     let settled = false;
-    const socket = net.createConnection({ host: u.hostname, port });
+    // URL.hostname keeps the brackets around an IPv6 literal ("[::1]"); net wants the bare
+    // address. Passed through as-is it fails name resolution (ENOTFOUND), which would report a
+    // listening IPv6 target as unreachable and make its subscriptions eligible for --delete.
+    const host = u.hostname.replace(/^\[(.*)\]$/, "$1");
+    const socket = net.createConnection({ host, port });
     const finish = (reachable) => {
       if (settled) return;
       settled = true;
@@ -254,8 +269,8 @@ async function run(opts) {
 
   const subscriptions = [];
   for (const sid of sids) {
-    const nu = await retrieveNu(hostRoot, sid, originator);
-    subscriptions.push({ sid, entries: nu.map((value) => ({ value, ...classifyNu(value) })) });
+    const snapshot = await retrieveSub(hostRoot, sid, originator);
+    subscriptions.push({ sid, snapshot, entries: snapshot.nu.map((value) => ({ value, ...classifyNu(value) })) });
   }
 
   // One probe per distinct origin, not per subscription or per nu entry -- several
@@ -321,6 +336,22 @@ async function run(opts) {
 async function deleteSubscriptions(hostRoot, originator, subs) {
   const results = [];
   for (const s of subs) {
+    // Eligibility was decided from a RETRIEVE taken before probing, and probing every origin can
+    // take a while. Re-read just before deleting and skip anything that changed in between -- a
+    // repointed nu was never probed. oneM2M has no conditional DELETE, so a change landing between
+    // this re-read and the DELETE itself is still possible; this narrows the window to one round
+    // trip instead of the whole run.
+    let current;
+    try {
+      current = await retrieveSub(hostRoot, s.sid, originator);
+    } catch (err) {
+      results.push({ sid: s.sid, rsc: null, ok: false, skipped: true, reason: `re-read failed: ${err.message}` });
+      continue;
+    }
+    if (!s.snapshot || !sameSnapshot(s.snapshot, current)) {
+      results.push({ sid: s.sid, rsc: null, ok: false, skipped: true, reason: "changed since it was probed" });
+      continue;
+    }
     const res = await onem2mRequest(hostRoot, { method: "DELETE", to: s.sid, originator });
     results.push({ sid: s.sid, rsc: res.rsc, ok: res.rsc === RSC_DELETED });
   }
@@ -391,7 +422,10 @@ function printReport(result) {
       } else {
         const ok = d.results.filter((r) => r.ok).length;
         console.log(`--delete --yes: deleted ${ok}/${d.results.length} subscription(s):`);
-        for (const r of d.results) console.log(`    ${r.ok ? "OK  " : "FAIL"} ${r.sid} rsc=${r.rsc}`);
+        for (const r of d.results) {
+          if (r.skipped) console.log(`    SKIP ${r.sid} (${r.reason})`);
+          else console.log(`    ${r.ok ? "OK  " : "FAIL"} ${r.sid} rsc=${r.rsc}`);
+        }
       }
     }
   }
@@ -447,7 +481,7 @@ async function main(argv) {
 
 module.exports = {
   parseArgs, usage, classifyNu, splitCseBaseUrl, defaultCseBaseUrl,
-  onem2mRequest, discoverSubscriptionSids, retrieveNu, probeOrigin,
+  onem2mRequest, discoverSubscriptionSids, retrieveNu, retrieveSub, probeOrigin,
   run, deleteSubscriptions, toPublic, main,
 };
 

@@ -786,6 +786,9 @@ What it does:
 - `--delete` only removes a `<subscription>` when **every** one of its `nu` entries was probed
   and **all** of them were unreachable. A subscription with even one reachable or not-probed `nu`
   is left alone. Without `--yes` it is a dry run (nothing is deleted).
+- Just before each delete the subscription is read again. If it changed since it was probed —
+  a different `nu`, a later `lastModifiedTime`, or a different resource under the same name — it
+  is skipped and listed as `SKIP`. Run the script again to re-probe it.
 
 Exit codes: `0` nothing unreachable, `1` unreachable targets found (whether or not `--delete`
 removed them), `2` an execution error (cannot reach the CSE, bad arguments, a delete request
