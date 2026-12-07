@@ -21,6 +21,54 @@ SemVer, made concrete for this project:
 At release time, close off `[Unreleased]` as `## vX.Y.Z (YYYY-MM-DD)` and bump
 `package.json` along with it.
 
+## [Unreleased]
+
+### Fixed: a dead HTTP notification target was retried forever and flooded the log
+
+A `<subscription>` whose `notificationURI` named a server that was actually down was retried on
+every single event, forever, and every failed attempt logged the full HTTP client error object —
+its own enumerable properties include the entire outgoing request, which is hundreds of lines per
+failure. Six subscriptions pointed at one dead `localhost` port once made a console unreadable
+within a few notification cycles.
+
+A connection failure (no response at all — `ECONNREFUSED`, `ENOTFOUND`, a timeout, ...) to a given
+target's origin (scheme+host+port) is now logged once at `warn` per failure streak; later failures
+in the same streak drop to `debug`, with a roll-up `warn` every `log_summary_interval_seconds` and
+one `info` line when the target answers again. A `4xx`/`5xx` rejection is unaffected — it is
+reachable, so it stays a per-event `warn` as before, with its body truncated if it is large.
+
+After `suspend_after_failures` consecutive connection failures, that origin's notifications are
+held back entirely (counted, not sent) for `suspend_initial_seconds`; the next one due is let
+through as a probe, and a failed probe doubles the interval up to `suspend_max_seconds`. See
+[docs/how-to.md](docs/how-to.md#what-happens-when-a-notification-target-is-down) for the full
+behaviour, including the trade-off (nothing is attempted against a suspended target until its next
+probe, even right after it comes back).
+
+New optional config, `cse.notification_target_health` in `config/local.json`:
+
+```json
+{"cse": {"notification_target_health": {
+  "suspend_after_failures": 3, "suspend_initial_seconds": 30,
+  "suspend_max_seconds": 600, "log_summary_interval_seconds": 300
+}}}
+```
+
+`suspend_after_failures: 0` disables suspension/backoff while keeping the log de-duplication. A
+`local.json` that does not mention the key at all gets these same defaults.
+
+When `metrics.enabled`, three new Prometheus metrics: `mobius4_notifications_failed_total{reason}`
+(`"connection"` or `"rejected"`), `mobius4_notifications_skipped_total`, and
+`mobius4_notification_targets_suspended` (gauge). None carries the target URL as a label.
+
+### Added: `npm run notification-targets` — find and clean up dead notification targets
+
+A separate operator script, run outside the CSE over the standard oneM2M HTTP API, that discovers
+every `<subscription>`, probes each absolute `http(s)` `nu` with a single TCP connect (never a
+fake notification), and reports which origins are unreachable and which subscriptions point at
+them. `--delete` removes only a subscription whose `nu` were all probed and all unreachable
+(dry run without `--yes`); `--json` for machine-readable output. See
+[docs/how-to.md](docs/how-to.md#finding-and-cleaning-up-dead-subscriptions-npm-run-notification-targets).
+
 ## v4.25.1 (2026-11-17)
 
 **Why PATCH**: two access-control fixes; nothing is added and nothing needs to be done to upgrade.

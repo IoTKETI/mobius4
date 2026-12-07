@@ -1283,3 +1283,25 @@ Nothing required. Two access-control decisions change:
   for everyone but the administrator.
 - If `accessControlPolicyIDs` lists an `<accessControlPolicy>` that has since been deleted, the
   remaining policies still decide. A request one of them grants used to be refused `4103`.
+
+## Unreleased
+
+Nothing required. No migration, no mandatory configuration change — the defaults reproduce
+today's logging and keep retrying every target exactly as before, except that a target which
+stays down long enough is now temporarily suspended (see
+[docs/how-to.md](how-to.md#what-happens-when-a-notification-target-is-down) for what that means
+for a deployment with a target that is actually down).
+
+New optional config block, `cse.notification_target_health` in `config/local.json` — omit it
+entirely and these defaults apply:
+
+```json
+{"cse": {"notification_target_health": {
+  "suspend_after_failures": 3, "suspend_initial_seconds": 30,
+  "suspend_max_seconds": 600, "log_summary_interval_seconds": 300
+}}}
+```
+
+New script, `npm run notification-targets`, for finding and optionally deleting `<subscription>`s
+whose notification target is unreachable. Nothing to run as part of the upgrade itself — it is an
+operator tool, used when you choose to.

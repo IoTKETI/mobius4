@@ -673,6 +673,124 @@ the addressed resource, per `TS-0004:7.5.1.2.3`:
 Grant it the way any other privilege is granted — an `<accessControlPolicy>` whose `acop` includes
 the NOTIFY bit (16), named in the target resource's `acpi`.
 
+## What happens when a notification target is down
+
+This is an operational concern, not a standard behaviour — it does not change any oneM2M
+interface, response code, or notification body. It exists because a `<subscription>` whose
+`notificationURI` (`nu`) points at a server that is actually down used to be retried on *every*
+single event forever, and every failed attempt logged the underlying HTTP client's error object in
+full (its own enumerable properties include the entire outgoing request — headers, the whole
+Node.js request object — which is hundreds of lines per failure). Six subscriptions pointed at a
+dead `localhost` port once filled a console with nothing else within a few notification cycles.
+
+### Log behaviour for a connection failure
+
+A **connection failure** — the attempt got no response at all (`ECONNREFUSED`, `ENOTFOUND`,
+`EHOSTUNREACH`, `ECONNRESET`, a timeout, ...) — is logged differently depending on where it falls
+in a streak of failures to the same target:
+
+| When | Level | What it says |
+|---|---|---|
+| 1st failure of a streak | `WARN` | `sur`, `target`, the error `code` and `message` (never the raw error object) |
+| later failures in the same streak | `DEBUG` | the same fields |
+| every `log_summary_interval_seconds` while still failing | `WARN` | a roll-up: how many failures, the last error code, when the streak started, how many notifications were skipped while suspended — logged at the moments a send is actually attempted (see below), not on an idle timer |
+| the target answers again (recovery) | `INFO` | how many failures and how many skipped notifications preceded it |
+
+A target that answers with a rejection (`4xx`/`5xx`) is a different case: it is reachable, so it
+is logged per event at `WARN` as before (with its response body truncated if it is large), and it
+never counts toward the behaviour below.
+
+### Suspension and backoff
+
+Failures are tracked per **origin** — scheme + host + port of the notification URL, not the full
+path — because a server that is down is down for every `<subscription>` pointed at it, and several
+subscriptions commonly point at different paths on the same server.
+
+After `suspend_after_failures` consecutive connection failures to an origin, mobius4 stops sending
+to it: every notification that would have gone there is skipped (counted, not attempted) for
+`suspend_initial_seconds`. Once that interval elapses, the next notification due is let through as
+a single probe. If it succeeds (any response, including a rejection), the origin is marked healthy
+again. If it also fails to connect, the interval doubles (capped at `suspend_max_seconds`) and the
+origin stays suspended. All of this is in-memory only — restarting mobius4 forgets every origin's
+history and starts counting from zero.
+
+**Trade-off**: while an origin is suspended, nothing is attempted against it — not even the
+notifications that would have been delivered successfully had the target come back early. In the
+worst case, a target that recovers right after being suspended will not see a notification until
+the next probe is due, up to `suspend_max_seconds` later. This does not lose more than before (a
+dead target was never retried anyway), but it can look like "it came back and nothing arrived for a
+while" from the outside — the recovery `INFO` log line is the signal that mobius4 noticed.
+
+### Configuration (`cse.notification_target_health` in `config/local.json`)
+
+```json
+{
+  "cse": {
+    "notification_target_health": {
+      "suspend_after_failures": 3,
+      "suspend_initial_seconds": 30,
+      "suspend_max_seconds": 600,
+      "log_summary_interval_seconds": 300
+    }
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `suspend_after_failures` | `3` | Consecutive connection failures before an origin is suspended. `0` disables suspension/backoff entirely — the per-event/summary log de-duplication above still applies. |
+| `suspend_initial_seconds` | `30` | How long an origin stays suspended after the first time it crosses the threshold. |
+| `suspend_max_seconds` | `600` | The ceiling the backoff interval doubles up to. |
+| `log_summary_interval_seconds` | `300` | How often the roll-up `WARN` line is emitted while an origin keeps failing. |
+
+Every key is a non-negative integer, and `suspend_initial_seconds` must not exceed
+`suspend_max_seconds`; mobius4 refuses to start otherwise. A `local.json` that predates this
+feature and does not mention the key at all behaves exactly as these defaults describe.
+
+### Metrics (when `metrics.enabled`)
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `mobius4_notifications_failed_total{reason}` | counter | Notifications that did not succeed — `reason="connection"` (no response) or `reason="rejected"` (4xx/5xx) |
+| `mobius4_notifications_skipped_total` | counter | Notifications not attempted because their target origin was suspended |
+| `mobius4_notification_targets_suspended` | gauge | Current number of origins under suspension |
+
+No metric is labelled by target URL — an `nu` is operator-controlled data, and labelling by it
+would let a deployment's own `<subscription>` configuration grow the number of time series this
+process reports without bound.
+
+### Finding and cleaning up dead subscriptions (`npm run notification-targets`)
+
+Suspension stops the noise and the wasted connection attempts, but it does not clean up a
+`<subscription>` that will never need to notify again. `scripts/notification-targets.js` is a
+separate, read-mostly operator tool for that — it runs outside the CSE, over the standard oneM2M
+HTTP API, as an admin originator. It does not share any state with the suspension/backoff
+machinery above (it is a different process), and it never sends a fake notification: the only
+network activity against a target is a single TCP connect per origin.
+
+```sh
+npm run notification-targets                               # report only
+npm run notification-targets -- --delete                   # dry run: show what --delete would remove
+npm run notification-targets -- --delete --yes             # actually delete
+npm run notification-targets -- --json                     # machine-readable report
+npm run notification-targets -- --cse http://host:7599/Mobius --origin SomeAdmin --timeout 5000
+```
+
+What it does:
+
+- Discovers every `<subscription>` under the CSEBase and retrieves each one's `nu`.
+- For every `nu` entry that is an absolute `http(s)` URL, probes its origin once (TCP connect,
+  `--timeout` milliseconds, default 3000). An `nu` that is an MQTT URL, an AE-ID, or a resource
+  path is reported as "not probed" — this script does not fabricate traffic for those.
+- Prints each origin's reachability and the subscriptions pointing at it, then a summary.
+- `--delete` only removes a `<subscription>` when **every** one of its `nu` entries was probed
+  and **all** of them were unreachable. A subscription with even one reachable or not-probed `nu`
+  is left alone. Without `--yes` it is a dry run (nothing is deleted).
+
+Exit codes: `0` nothing unreachable, `1` unreachable targets found (whether or not `--delete`
+removed them), `2` an execution error (cannot reach the CSE, bad arguments, a delete request
+itself failed).
+
 ## Changes from previous version of Mobius
 
 ### Subscription/Notification
