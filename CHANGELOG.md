@@ -23,6 +23,8 @@ At release time, close off `[Unreleased]` as `## vX.Y.Z (YYYY-MM-DD)` and bump
 
 ## [Unreleased]
 
+## v4.25.2 (2026-12-08)
+
 ### Fixed: a dead HTTP notification target was retried forever and flooded the log
 
 A `<subscription>` whose `notificationURI` named a server that was actually down was retried on
@@ -68,6 +70,18 @@ fake notification), and reports which origins are unreachable and which subscrip
 them. `--delete` removes only a subscription whose `nu` were all probed and all unreachable
 (dry run without `--yes`); `--json` for machine-readable output. See
 [docs/how-to.md](docs/how-to.md#finding-and-cleaning-up-dead-subscriptions-npm-run-notification-targets).
+
+### Fixed: an `<AE>` with a dead first `pointOfAccess` never got the notification on its second
+
+When a `notificationURI` names an `<AE>`, the CSE walks that AE's `pointOfAccess` list and stops at
+the first entry that took the notification. The HTTP send reported success the moment the request
+was launched, before any connection was attempted, so the walk always stopped at the first entry:
+if that one was down, a live second entry never saw the notification. The walk now waits for the
+first entry's outcome and moves on when nothing answered there. An entry that answered with an
+error status counts as reached — the AE made its decision — and does not fall through.
+
+**Why PATCH**: no oneM2M capability, binding or migration is added (see the table above). The new
+`cse.notification_target_health` block is optional and the operator script runs outside the CSE.
 
 ## v4.25.1 (2026-11-17)
 

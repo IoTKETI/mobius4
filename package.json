@@ -1,6 +1,6 @@
 {
   "name": "mobius4",
-  "version": "4.25.1",
+  "version": "4.25.2",
   "description": "oneM2M CSE",
   "main": "mobius4.js",
   "engines": {

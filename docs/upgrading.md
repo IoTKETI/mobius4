@@ -1284,13 +1284,17 @@ Nothing required. Two access-control decisions change:
 - If `accessControlPolicyIDs` lists an `<accessControlPolicy>` that has since been deleted, the
   remaining policies still decide. A request one of them grants used to be refused `4103`.
 
-## Unreleased
+## v4.25.2
 
-Nothing required. No migration, no mandatory configuration change — the defaults reproduce
-today's logging and keep retrying every target exactly as before, except that a target which
-stays down long enough is now temporarily suspended (see
+Nothing required. No migration, no mandatory configuration change. Two things look different:
+
+- A notification target that is down is logged once per streak (with periodic summaries) instead
+  of once per notification with the full HTTP client error, and after three consecutive connection
+  failures it is temporarily suspended (see
 [docs/how-to.md](how-to.md#what-happens-when-a-notification-target-is-down) for what that means
 for a deployment with a target that is actually down).
+- A notification addressed to an `<AE>` whose first `pointOfAccess` is down now reaches the next
+  one in the list. It used to be lost.
 
 New optional config block, `cse.notification_target_health` in `config/local.json` — omit it
 entirely and these defaults apply:
