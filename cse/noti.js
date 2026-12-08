@@ -467,10 +467,10 @@ async function http_noti(noti_target, sgn) {
     // it again until its backoff interval elapses (DEC-142). 'skip' means exactly that: do not
     // send anything, do not log anything per attempt (the module already counted the skip; what
     // happened is visible in the periodic summary and in the skipped metric, not in a line per
-    // event). http_noti's return value stays true regardless -- this function is fire-and-forget
-    // and nothing downstream inspects it to mean "delivered".
+    // event). A skipped send was not delivered, so it resolves false like any other non-delivery
+    // (see the return value below).
     const decision = notiTargetHealth.get_default().should_send(noti_target);
-    if (decision === 'skip') return true;
+    if (decision === 'skip') return false;
     // decision is 'send' (the common case) or 'probe' (the one attempt allowed through to test a
     // suspended origin) -- both go on to make the same real HTTP request below.
 
@@ -492,8 +492,16 @@ async function http_noti(noti_target, sgn) {
         method: 'post', url: noti_target,
     }, 'notification primitive sent');
 
+    // The promise resolves true when the target answered -- accepted or rejected, it was reached and
+    // made its own decision -- and false when nothing answered (connection failure, timeout) or the
+    // send was skipped. It never rejects. send_a_noti awaits it while walking an <AE>'s
+    // pointOfAccess list so a dead first poa falls through to the next one; this used to return
+    // true as soon as the request was launched, which stopped that walk at the first poa whether or
+    // not anything was listening there. Callers with a URL notificationURI still do not await it:
+    // a notification must not hold up the request that triggered it.
+    //
     // axios handles HTTP and HTTPs automatically
-    axios
+    return axios
         .request({
             url: noti_target,
             method: "post",
@@ -515,6 +523,7 @@ async function http_noti(noti_target, sgn) {
         .then((resp) => {
             logger.debug({ target: noti_target, status: resp.status }, 'http notification acknowledged');
             report_recovery_if_any(noti_target, sur);
+            return true;
         })
         .catch((err) => {
             if (err.response) {
@@ -528,7 +537,7 @@ async function http_noti(noti_target, sgn) {
                 metrics.notificationsFailedTotal.inc({ reason: 'rejected' });
                 logger.warn({ sur, target: noti_target, status: err.response.status,
                     data: truncated_rejection_data(err.response.data) }, 'http notification rejected by target');
-                return;
+                return true;
             }
 
             // No response object: a connection failure (ECONNREFUSED, ENOTFOUND, EHOSTUNREACH,
@@ -551,9 +560,8 @@ async function http_noti(noti_target, sgn) {
                     }, 'http notification target still failing');
                 }
             }
+            return false;
         });
-
-    return true;
 }
 
 // to_override is the notificationURI when it named a resource rather than this broker URL --

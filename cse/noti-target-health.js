@@ -1,7 +1,7 @@
 "use strict";
 // Per-origin health tracking for HTTP notification targets.
 //
-// cse/noti.js's http_noti is fire-and-forget: it sends and does not remember. When a
+// cse/noti.js's http_noti used to send and forget: it did not remember a target. When a
 // subscription's nu names a server that is actually down, every event that would have notified
 // it keeps dialing the same dead address, and every attempt logs the full axios error object --
 // hundreds of lines, since an AxiosError's own enumerable properties include its entire request

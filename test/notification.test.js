@@ -1,7 +1,7 @@
 "use strict";
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { startServer } = require("./helpers/server");
+const { startServer, freePort } = require("./helpers/server");
 const { create, update, remove, createRoot, uniqueRn, CSE_BASE } = require("./helpers/onem2m");
 const { startSink, netOf } = require("./helpers/noti-sink");
 
@@ -327,6 +327,28 @@ test("nu as an unstructured resource-ID delivers to the <AE>'s pointOfAccess", a
   assert.equal(got.body["m2m:sgn"].nev.rep["m2m:cin"].con, marker);
 });
 
+test("an <AE> whose first pointOfAccess is down still gets the notification on its second", async () => {
+  // send_a_noti walks the <AE>'s poa list and stops at the first one that took the notification.
+  // http_noti used to report success the moment the request was launched, before any connection
+  // was attempted, so the walk always stopped at the first poa -- a dead first entry meant the
+  // notification was lost even with a live second one (BACKLOG-143 in mobius4-dev-tool).
+  //
+  // TS-0018에 해당 TP 없음 -- pointOfAccess fallback order is not the subject of any TP.
+  const deadPoa = `http://127.0.0.1:${await freePort()}`;
+  const rn = uniqueRn("ae");
+  const res = await create(srv.baseUrl, CSE_BASE, 2, {
+    "m2m:ae": { rn, api: "Nnoti.fallback", rr: true, poa: [deadPoa, sink.url] },
+  }, { originator: "" });
+  assert.equal(res.rsc, "2001", `failed to create the <AE>: ${res.raw.slice(0, 200)}`);
+  const { cntSid, subSid } = await cntSubbedTo(`${CSE_BASE}/${rn}`);
+  const marker = `fallback-${Date.now()}`;
+  await create(srv.baseUrl, cntSid, 4, { "m2m:cin": { con: marker } });
+
+  const got = await sink.waitFor((i) => i.body["m2m:sgn"]?.sur === subSid);
+  assert.equal(got.body["m2m:sgn"].nev.rep["m2m:cin"].con, marker,
+    "the second pointOfAccess receives the notification the dead first one could not");
+});
+
 test("a resource-ID nu naming an <AE> with no pointOfAccess drops the notification quietly", async () => {
   // There is nowhere to send it. What is being pinned is that the event does not take the CSE
   // down and does not stall the request that triggered it: a create still answers 2001, and a
@@ -362,7 +384,7 @@ test("an outgoing notification is readable in the debug log", async () => {
   // Its own server: the shared one runs at logLevel "error" and would drop a debug record.
   //
   // TS-0018에 해당 TP 없음.
-  const { startServer } = require("./helpers/server");
+  const { startServer, freePort } = require("./helpers/server");
   const { startSink } = require("./helpers/noti-sink");
   const logSrv = await startServer({ logLevel: "debug" });
   const logSink = await startSink();
@@ -401,7 +423,7 @@ test("a notification that cannot be delivered says so", async () => {
   // instead of at the target.
   //
   // TS-0018에 해당 TP 없음.
-  const { startServer } = require("./helpers/server");
+  const { startServer, freePort } = require("./helpers/server");
   const dropSrv = await startServer({ logLevel: "warn" });
   try {
     const dropRoot = await createRoot(dropSrv.baseUrl, "drop");
